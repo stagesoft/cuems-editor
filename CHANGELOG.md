@@ -1,6 +1,43 @@
+<!-- SPDX-FileCopyrightText: 2026 Stagelab Coop SCCL -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- SPDX-FileContributor: Ion Reguera <ion@stagelab.coop> -->
+
 # Changelog
 
-## Unreleased
+## Unreleased — project import (1amfwm7kcjp)
+
+Project import: the counterpart of the export (ClickUp 1amfwm7kcjp). Released together with the export (1amfwm7kana), whose archive it reads; the contract is `docs/project-archive.md`, section 8.
+
+### Added
+- `project_import` (the guard) and the `/upload` first frame with `"type": "PROJECT"` and a one-use ticket: the browser uploads the zip that Export made and the editor recreates the project and its media in the library. The show is protected always: a running show refuses, a loaded project needs `"accept_loaded": true`, and the rule is asked again when the upload ends, before each file and before the project is created.
+- `CuemsProjectImport`: checks the archive with no write to the library (the zip's directory bounded in bytes, the script through the defused parser and the box's schema, every entry read to its CRC), registers each media file through `CuemsDBMedia.new` (reusing a file of the same size and MD5, renaming on another content, taking a capital name to the library name as the upload does), creates the project under a new uuid and a free name, and answers with progress frames and a report. An import only adds; a failure keeps what was added and says so (I9).
+- `CuemsDBProject.import_project`, `add_media_relations(allow_missing=True)` (a file the library does not have becomes a relation with no media, healed by a later upload), `CuemsWsServer.ImportSlot` (one import at a time), `ProjectImportError`, and a staging folder `<library>/.import/` made 0700 and swept at start.
+
+### Fixed
+- A project whose save is a message above 1 MiB (about 700 DMX cues of 24 channels, 50 of 512) could not be saved: the editor closed the connection with 1009. The server now takes messages up to `MAX_PROJECT_BYTES` (8 MiB), the same limit as the `script.xml` an import takes (was 64 MiB).
+
+### Known limit
+- A project saved from a message between about 5.3 and 8 MiB can have a `script.xml` above 8 MiB: it saves and exports, but its archive cannot be imported.
+- A GO cuts the import's work in hand, except a Python step on the script (reading, parsing, validating, writing it: it ends, the next does not start; its time grows with the script, ClickUp 1amfwm7kkpe) and a copy into a `media/` on another filesystem.
+- `CuemsDBMedia.new` holds one database transaction across a file's sidecars (ClickUp 1amfwm7kcwk): a save from another session that lands in that window makes the registration fail, as it already does for an upload. Measured on .111, 1.05 GB: a 4.7 s window.
+
+## Unreleased — project export (1amfwm7kana)
+
+Project export reaches the browser on an installed controller (ClickUp 1amfwm7kana). Released together with cuems-common, which creates, serves (`Alias /exports`) and cleans (one day) `/var/lib/cuems/exports`; the editor does not work without it.
+
+### Fixed
+- The export wrote its zip under `/var/www/cuems/exports`, which nothing creates and the `cuems` user cannot create, and nothing served. `html_root_path` is now `/var/lib/cuems` (the parent of the exports folder, no longer a web root).
+- Two exports of one project at once collided in `<tmp>/<unix_name>`: the second's cleanup removed the first's files and the first published a valid but incomplete zip, with no error. Each export now writes its own file and publishes it with an atomic `os.replace`, so both complete and the last one owns the name.
+- Export is one pass instead of three: the zip is written stored (no deflate), straight from the library into `.<unix_name>.XXXX.part` (name cut to 200 bytes, locked while written) in the exports folder (`0600`, 1 MiB chunks, zip64 when needed), then `0644` and published as `<unix_name>.zip`, **replacing the project's previous export** (one zip per project, no `-001`, `-002`; a download already reading the old file finishes it). Nothing is copied to `/tmp`. The answer to the UI is unchanged (`exports/<file>.zip`).
+
+### Added
+- Refusals with one-line texts (the UI shows them as they are): the exports folder missing or not writable, or the apache conf `/etc/apache2/conf-enabled/cuems-exports.conf` not enabled (the editor creates neither); less than the reserve left on the exports filesystem (the larger of 5 GiB and a tenth of it, counting exports in progress); a media file whose size changed while it was zipped.
+- The show is protected always: `project_export` asks the engine first. `running` is refused; `loaded` is refused unless the request carries `"accept_loaded": true` (sent by the UI after the operator accepts a warning); no usable answer is refused; `none` goes on. Nothing is stopped or unloaded. New `CuemsWsUser._engine_status()`; `_engine_running()` keeps its answers.
+- A media file listed twice for one project gives one zip entry. `ExportError`.
+- At start the editor removes the `*.part` files an export killed in mid-write left in the exports folder, not one a running editor still holds; it never creates the folder.
+- An export writes no more than it measured for the free-space check, and fails if the project script or a medium changes size while it is zipped.
+
+## Unreleased — save-time gate for media cues (869fej07m)
 
 Save-time gate for media cues without a usable media block (closes ClickUp 869fej07m).
 
