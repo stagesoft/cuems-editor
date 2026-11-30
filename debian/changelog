@@ -1,3 +1,24 @@
+cuems-editor (0.1.0rc1-9) bookworm; urgency=medium
+
+  * Merge rc1 into debian/bookworm (0.1.0rc1-9, PRs #15 and #16).
+  * Project export fixed (1amfwm7kana): the zip is written in one pass into
+    /var/lib/cuems/exports and replaced atomically, refused when disk space
+    would run short and while a show runs; with a project loaded the operator
+    accepts a warning. Depends on cuems-common >= 1.3.0-27.
+  * Project import (1amfwm7kcjp): a zip made by the export is uploaded and the
+    project and its media are recreated in the library. Refused while a show
+    runs; with a project loaded the operator accepts a warning; a GO cuts an
+    import. An import only adds. Outputs of nodes the cluster does not have
+    are kept as they are: those cues do not play.
+  * One limit of 8 MiB for a project (1amfwm7kcjp): the script an import takes
+    and the message a save sends (above 1 MiB a save closed the connection).
+  * UPGRADE NOTE: the web interface is not in any package (1amfwm7kana,
+    1amfwm7kcjp). The export and import buttons need the build of
+    cuems-frontend main at 633886b copied into /var/www with "cp -r"; never
+    "rsync --delete", which removes the hand-placed .htaccess.
+
+ -- Ion Reguera <ion@stagelab.coop>  Mon, 30 Nov 2026 20:54:09 +0100
+
 cuems-editor (0.1.0rc1-8) bookworm; urgency=medium
 
   * Merge rc1 into debian/bookworm (0.1.0rc1-8, 869ejxng3 batch, PR #12):

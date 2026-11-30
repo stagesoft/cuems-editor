@@ -10,8 +10,12 @@ import sys
 
 from cuemsutils.log import logged, Logger
 
-from cuemseditor.CuemsErrors import EngineError, NonExistentItemError
+from cuemseditor.CuemsErrors import EngineError, NonExistentItemError, ProjectImportError
 from cuemseditor.CuemsMediaRefresh import check_media_on_open, refresh_media_before_load
+from cuemseditor import CuemsProjectImport
+# The rule of D3 (1amfwm7kcjp), one function for the guard and every later
+# check; it lives beside the import's texts and is named here as well.
+from cuemseditor.CuemsProjectImport import import_refusal
 
 TIMEOUT = 25  # TODO: make it configurable, or get from settings
 
@@ -125,7 +129,8 @@ class CuemsWsUser():
                     "project_trash_delete": lambda: self.request_delete_project_trash(value, action),
                     "project_list": lambda: self.list_project(action),
                     "project_duplicate": lambda: self.request_duplicate_project(value, action),
-                    "project_export": lambda: self.request_export_project(value, action),
+                    "project_export": lambda: self.request_export_project(value, action, data.get("accept_loaded")),
+                    "project_import": lambda: self.request_import_project(value, action, data.get("accept_loaded")),
                     "file_list": lambda: self.list_file(action),
                     "project_trash_list": lambda: self.list_project_trash(action),
                     "file_trash_list": lambda: self.list_file_trash(action),
@@ -373,6 +378,24 @@ class CuemsWsUser():
             return None
         status = result.get('status') if isinstance(result, dict) else None
         return {'running': True, 'none': False}.get(status)
+
+    async def _engine_status(self):
+        """The engine's ``project_status`` word: ``'running'``, ``'loaded'`` or
+        ``'none'``; ``None`` when it does not answer or says anything else.
+
+        ``_engine_running`` maps ``loaded`` to ``None`` (the media check treats
+        it as "no answer", 1amfwm7kc5g); the export guard needs the word.
+        """
+        action_uuid = str(new_uuid())
+        command = {"action": "project_status", "action_uuid": action_uuid}
+        try:
+            result = await self.comunicate_with_engine('project_status', action_uuid, command,
+                                                       query_mode=True)
+        except Exception as e:
+            Logger.info(f'project_status before an export: {e}')
+            return None
+        status = result.get('status') if isinstance(result, dict) else None
+        return status if status in ('running', 'loaded', 'none') else None
 
     async def hw_discovery(self, action):
         """Ask the engine to run a hardware discovery scan.
@@ -763,14 +786,95 @@ class CuemsWsUser():
             Logger.error("error: {} {}".format(type(e), e))
             await self.notify_error_to_user(str(e), uuid=project_uuid, action=action)
 
-    async def request_export_project(self, project_uuid, action):
+    async def request_export_project(self, project_uuid, action, accept_loaded=None):
+        """Export a project to a zip, unless a show would be put at risk.
+
+        The show is protected always (1amfwm7kana, D17, D20): the engine is
+        asked its status first, and nothing is stopped, unloaded or touched.
+        ``running`` is refused; ``loaded`` (armed, waiting for GO) is refused
+        unless the request carries ``accept_loaded: true`` (only the JSON
+        ``true``), which the UI sends after the operator accepts the warning;
+        no usable answer is refused; ``none`` goes on.
+        """
         try:
+            status = await self._engine_status()
+            refusal = None
+            if status == 'running':
+                refusal = 'A show is running: stop it before exporting a project'
+            elif status is None:
+                refusal = ('Cannot check whether a show is running (the engine does not '
+                           'answer): nothing was exported')
+            elif status == 'loaded' and accept_loaded is not True:
+                refusal = ('A project is loaded and waiting for GO: an export reads the whole '
+                           'project from disk and can make the next GO late. Accept the warning '
+                           'in the export dialog to go on')
+            if refusal is not None:
+                Logger.warning("export of {} refused: {}".format(project_uuid, refusal))
+                await self.notify_error_to_user(refusal, uuid=project_uuid, action=action)
+                return
+            if status == 'loaded':
+                Logger.warning("export of {} accepted while a project is loaded".format(project_uuid))
             Logger.info("user {} exporting project: {}".format(id(self.websocket), project_uuid))
             exported_file_url = await self.server.event_loop.run_in_executor(self.server.executor, self.server.db.project.export, project_uuid)
             await self.outgoing.put(json.dumps({"type": action, "value": exported_file_url}))
         except Exception as e:
             Logger.error("error: {} {}".format(type(e), e))
             await self.notify_error_to_user(str(e), uuid=project_uuid, action=action)
+
+    async def request_import_project(self, value, action, accept_loaded=None):
+        """The guard of a project import (1amfwm7kcjp, D3, D5, D6): asked before
+        a byte is uploaded; its answer is a one-use ticket for ``/upload``.
+
+        *value* is ``{"size": <bytes of the zip>, "name": <file name, for the
+        journal only>}``. The show is protected always: the engine is asked
+        its status and the rule of D3 applied (:func:`import_refusal`);
+        nothing is stopped, unloaded or touched. Then the zip must fit in the
+        staging folder with the reserve to spare (D6), and the one import slot
+        must be free (I1). Every refusal is an action error with its text.
+        """
+        try:
+            size = value.get('size') if isinstance(value, dict) else None
+            if type(size) is not int or size <= 0:
+                outcome = 'Import refused: the size of the archive is not a positive number of bytes'
+            else:
+                outcome = await self._import_guard(size, accept_loaded)
+            if isinstance(outcome, str):
+                Logger.warning(f'import refused: {outcome}')
+                await self.notify_error_to_user(outcome, action=action)
+                return
+            status, ticket = outcome
+            if status == 'loaded':
+                Logger.warning('import accepted while a project is loaded')
+            Logger.info(f"user {id(self.websocket)} importing {value.get('name')!r}, {size} bytes")
+            await self.outgoing.put(json.dumps({"type": action, "value": {
+                "ticket": ticket, "expires_s": CuemsProjectImport.TICKET_TTL_S}}))
+        except Exception as e:
+            Logger.error("error: {} {}".format(type(e), e))
+            await self.notify_error_to_user(str(e), action=action)
+
+    async def _import_guard(self, size, accept_loaded):
+        """The refusal text, or ``(status, ticket)`` when the import may start."""
+        status = await self._engine_status()
+        refusal = import_refusal(status, accept_loaded)
+        if refusal is not None:
+            return refusal
+        # A held slot is answered before the space (R3): the running import's
+        # claim counts in that check, and "No space" beside the free room it
+        # prints would send the operator deleting media instead of waiting.
+        # ``take`` below stays the atomic one (no await between them).
+        if self.server.import_slot.busy:
+            return CuemsProjectImport.I1
+        try:
+            root = CuemsProjectImport.ensure_staging_root(self.server.settings_dict)
+        except ProjectImportError as e:
+            return str(e)
+        refusal = CuemsProjectImport.space_refusal(root, size)
+        if refusal is not None:
+            return refusal
+        try:
+            return status, self.server.import_slot.take(size, accept_loaded is True, self)
+        except ProjectImportError as e:
+            return str(e)
 
     async def request_restore_project(self, project_uuid, action):
         """Restore a trashed project and notify the client and other users.
