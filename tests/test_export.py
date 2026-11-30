@@ -33,6 +33,7 @@ from unittest import mock
 
 import pytest
 
+from cuemseditor import CuemsSpace
 import cuemseditor.CuemsDBProject as p
 import cuemseditor.CuemsWsUser as wsu
 from cuemseditor.CuemsDBModel import Media, Project, ProjectMedia
@@ -431,7 +432,9 @@ class TestReserveOrderAndNames:
         open(other_part, 'wb').close()
         disk.total = 20 * GIB
         disk.free = need + reserve + 1000      # fits alone, not beside the other one
-        monkeypatch.setitem(p._exports_running, 'other', [need, other_part])
+        # the other one's claim, as an export or an import registers it (CuemsSpace)
+        other = CuemsSpace.claim(env.folder, need, lambda usage: 0,
+                                 written=lambda: CuemsSpace.size_of(other_part))
 
         def read_then_the_other_writes(path):
             answer = disk(path)                # the free space as it is now ...
@@ -439,8 +442,11 @@ class TestReserveOrderAndNames:
             return answer
 
         monkeypatch.setattr(p.shutil, 'disk_usage', read_then_the_other_writes)
-        with pytest.raises(Exception) as ei:
-            env.export()
+        try:
+            with pytest.raises(Exception) as ei:
+                env.export()
+        finally:
+            CuemsSpace.release(other)
         assert str(ei.value).startswith('No space to export')
 
     @pytest.mark.parametrize('name', ['x' * 245, '\u00e9' * 124], ids=['245-ascii', '248-bytes-of-accents'])
@@ -669,6 +675,11 @@ class TestSweep:
         s = get_settings()
         s['tmp_path'] = str(tmp_path / 'tmp-upload')
         s['html_root_path'] = str(tmp_path / 'varlib')
+        # ensure_directories also sweeps the import's staging folder under the
+        # library: without this the test made <real library>/.import as whoever
+        # ran the suite (1amfwm7kcjp, found on .111 on 2026-11-25).
+        s['library_path'] = str(tmp_path / 'lib')
+        os.makedirs(s['library_path'], exist_ok=True)
         return s
 
     def test_10_removes_part_files_dotted_or_not_and_creates_nothing(self, tmp_path):

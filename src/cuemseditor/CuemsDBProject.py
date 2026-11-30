@@ -5,7 +5,6 @@ import contextlib
 import fcntl
 import os
 import tempfile
-import threading
 import time
 import traceback
 import shutil
@@ -23,6 +22,7 @@ from cuemsutils.log import logged, Logger
 from cuemsutils.tools import media_sidecars
 
 
+from cuemseditor import CuemsSpace
 from cuemseditor.CuemsErrors import *
 from cuemseditor.CuemsDBModel import Project, Media, ProjectMedia
 from cuemseditor.CuemsDBMedia import (
@@ -44,10 +44,15 @@ EXPORT_PART_NAME_BYTES = 200
 EXPORT_CONF_PATH = '/etc/apache2/conf-enabled/cuems-exports.conf'
 
 _GIB = 1024 ** 3
-#: Exports running in this process: token -> [bytes to write, its .part path].
-#: They take room the filesystem has not yet lost, so the refusal counts them.
-_exports_lock = threading.Lock()
-_exports_running = {}
+#: The longest name a script may carry (``script.xsd``, 1 to 60 characters, N3).
+SCRIPT_NAME_MAX = 60
+# Exports and imports running in this process take room the filesystem has not
+# yet lost: both register it in ``CuemsSpace`` and both refusals count it (R3).
+
+
+def export_reserve(usage):
+    """D14: the larger of :data:`EXPORT_MIN_RESERVE` and a tenth of the filesystem."""
+    return max(EXPORT_MIN_RESERVE, usage.total // EXPORT_RESERVE_FRACTION)
 
 
 def _copy_stream(src, dst, size):
@@ -196,7 +201,7 @@ def db_dimensions_resolver(file_name):
     return dimensions_of_row(media)
 
 
-def fix_media_durations_in_contents(contents, resolver, dimensions_resolver=None):
+def fix_media_durations_in_contents(contents, resolver, dimensions_resolver=None, stop=None):
     """Overwrite each cue ``Media``'s duration, and VideoCues' stored size,
     from the resolvers, in place.
 
@@ -225,12 +230,14 @@ def fix_media_durations_in_contents(contents, resolver, dimensions_resolver=None
             ``KeyError`` for a media file absent from the DB.
         dimensions_resolver: optional callable ``file_name -> dict | None``
             (see :func:`db_dimensions_resolver`); ``KeyError`` for an orphan.
+        stop: called before each cue and when a block fails; raises to give
+            the walk up (an import cut by a GO, D19 of 1amfwm7kcjp).
 
     Returns:
         :class:`DurationFixStats`.
     """
     stats = DurationFixStats()
-    _walk_media_durations(contents, resolver, dimensions_resolver, stats)
+    _walk_media_durations(contents, resolver, dimensions_resolver, stats, stop)
     return stats
 
 
@@ -257,7 +264,7 @@ def _set_dimensions(media, values, cue_type='VideoCue'):
             media[key] = value
 
 
-def _fix_one_media(cue_type, media, resolver, dimensions_resolver, stats):
+def _fix_one_media(cue_type, media, resolver, dimensions_resolver, stats, stop=None):
     file_name = media.get('file_name')
     before = _dimensions_snapshot(media)
     try:
@@ -293,6 +300,8 @@ def _fix_one_media(cue_type, media, resolver, dimensions_resolver, stats):
                 return
             _set_dimensions(media, values, cue_type)
     except Exception as e:
+        if stop:
+            stop()              # the walk given up is not a failed block
         stats.errors.append(file_name)
         Logger.warning(f'media metadata fix skipped for {file_name!r}: '
                        f'{type(e).__name__}: {e}')
@@ -301,7 +310,7 @@ def _fix_one_media(cue_type, media, resolver, dimensions_resolver, stats):
             stats.dimension_changes += 1
 
 
-def _walk_media_durations(contents, resolver, dimensions_resolver, stats):
+def _walk_media_durations(contents, resolver, dimensions_resolver, stats, stop=None):
     if not contents:
         return
     for item in contents:
@@ -310,7 +319,7 @@ def _walk_media_durations(contents, resolver, dimensions_resolver, stats):
         # Handle nested CueLists
         if 'CueList' in item:
             _walk_media_durations(item['CueList'].get('contents', []), resolver,
-                                  dimensions_resolver, stats)
+                                  dimensions_resolver, stats, stop)
 
         # Check for AudioCue or VideoCue wrappers
         if 'AudioCue' in item:
@@ -322,7 +331,9 @@ def _walk_media_durations(contents, resolver, dimensions_resolver, stats):
 
         media = cue_data.get('Media') if isinstance(cue_data, dict) else None
         if media and isinstance(media, dict):
-            _fix_one_media(cue_type, media, resolver, dimensions_resolver, stats)
+            if stop:
+                stop()
+            _fix_one_media(cue_type, media, resolver, dimensions_resolver, stats, stop)
 
 
 def _fade_duration_ms(duration):
@@ -903,7 +914,7 @@ class CuemsDBProject(StringSanitizer):
     # SAFETY NET (see update()): overwrite frontend-sent Media durations from
     # the DB. Delegates to the module-level fix_media_durations_in_contents so
     # the repair script and this path share one walk.
-    def _fix_media_durations(self, data):
+    def _fix_media_durations(self, data, stop=None):
         """Overwrite each cue's ``Media.duration``, and each VideoCue's stored
         pixel size and file size, from the database.
 
@@ -911,19 +922,23 @@ class CuemsDBProject(StringSanitizer):
         legacy frontend behaviour of sending ``00:00:00.000``. Orphaned media
         references (no ``Media`` row) are logged, not modified. The frontend
         never sends the stored size, so it is always added here (869fat84r).
+        ``stop()`` raises to give the fill up (D19 of 1amfwm7kcjp).
         """
         try:
             cuelist = data.get('CuemsScript', {}).get('CueList', {})
             contents = cuelist.get('contents', [])
-            stats = fix_media_durations_in_contents(contents, *self._save_resolvers())
+            stats = fix_media_durations_in_contents(contents, *self._save_resolvers(stop),
+                                                    stop=stop)
             if stats.orphans:
                 Logger.warning(
                     f"media duration fix: {len(stats.orphans)} cue(s) reference "
                     f"media not in DB (duration left as-is): {stats.orphans}")
         except Exception as e:
+            if stop:
+                stop()
             Logger.warning(f"Could not fix media durations: {e}")
 
-    def _save_resolvers(self):
+    def _save_resolvers(self, stop=None):
         """The save path's resolvers, ``(duration, stored values)``, for one
         save (869fat84r).
 
@@ -949,7 +964,7 @@ class CuemsDBProject(StringSanitizer):
                     media = Media.get(Media.unix_name == file_name)
                 except DoesNotExist:
                     raise KeyError(file_name)
-                media = self._verify_row_for_save(media, deadline)
+                media = self._verify_row_for_save(media, deadline, stop)
                 rows[file_name] = media
             return rows[file_name]
 
@@ -974,7 +989,7 @@ class CuemsDBProject(StringSanitizer):
 
         return duration, stored_values
 
-    def _verify_row_for_save(self, media, deadline):
+    def _verify_row_for_save(self, media, deadline, stop=None):
         """Measure a row's file before a save writes its values, when the row
         has no stored size yet (legacy) or its file no longer matches it (a
         file replaced by hand): so a save writes the file's real values
@@ -987,8 +1002,11 @@ class CuemsDBProject(StringSanitizer):
         if check is None or check.state not in ('legacy', 'changed'):
             return media
         try:
-            self._verify_media_row(media, check.path, legacy=(check.state == 'legacy'))
+            self._verify_media_row(media, check.path, legacy=(check.state == 'legacy'),
+                                   stop=stop)
         except Exception as e:
+            if stop:
+                stop()
             Logger.error(f'could not verify {media.unix_name}: {type(e).__name__}: {e}')
             return media
         return Media.get_or_none(Media.uuid == media.uuid) or media
@@ -1212,6 +1230,91 @@ class CuemsDBProject(StringSanitizer):
         except DoesNotExist:
             raise NonExistentItemError("item with uuid: {} does not exist".format(uuid))
 
+    def import_project(self, data, unix_name, name, stop=None):
+        """Create the project of an imported archive (1amfwm7kcjp, D10, D11).
+
+        *data* is the archive's script as read and checked by
+        ``CuemsProjectImport``, its Media blocks already pointing at the
+        library's files; *unix_name* is the archive's top folder and *name*
+        the script's name. Unlike :meth:`new`, a taken pair is not an error:
+        the first free one of ``<unix_name>-NNN`` / ``<name> (N)`` is taken, as
+        :meth:`duplicate` does, the name cut to fit the script's 60 characters
+        (N3). ``stop()`` raises to create nothing (D19): it is called through
+        the duration fill, before the transaction and between the steps inside
+        it, which then rolls back; the step in hand ends, the write of the
+        script included. The project gets a new uuid and the dates of now; the save gates
+        are not applied (the importer reports what they would refuse), and a
+        file the library does not have is a relation with no media (D9).
+
+        The duration fill and its probes run first, with no transaction open,
+        as in :meth:`new`; then one short transaction holds the pair, the
+        row, the folder, the relations and the script (round 2, row 3).
+
+        Returns:
+            ``(uuid, unix_name, name)`` of the project created.
+        """
+        if not unix_name or StringSanitizer.sanitize_dir_permit_increment(unix_name) != unix_name:
+            raise ValueError(f'not a project folder name: {unix_name!r}')
+        project_uuid = str(new_uuid())
+        now = new_datetime()
+        script = data['CuemsScript']
+        script['id'] = project_uuid
+        script['created'] = now
+        script['modified'] = now
+        self._fix_media_durations(data, stop=stop)
+        given_up = []
+
+        def go_on():
+            if stop:
+                try:
+                    stop()
+                except BaseException:
+                    given_up.append(True)
+                    raise
+
+        go_on()
+
+        folder = None
+        with self.db.atomic() as transaction:
+            try:
+                unix_name, name = self._free_import_pair(unix_name, name)
+                script['name'] = name
+                go_on()
+                project_object = CuemsParser(data).parse()
+                go_on()
+                project = Project.create(uuid=project_uuid, unix_name=unix_name, name=name,
+                                         description=StringSanitizer.sanitize_text_size(script.get('description')),
+                                         created=now, modified=now)
+                os.mkdir(os.path.join(self.projects_path, unix_name))
+                folder = os.path.join(self.projects_path, unix_name)
+                self.add_media_relations(project, project_object, allow_missing=True)
+                go_on()
+                self.save_xml(unix_name, project_object)
+                return project_uuid, unix_name, name
+            except Exception as e:
+                transaction.rollback()
+                if given_up:
+                    Logger.info('the project to import was given up inside its creation: rolled back')
+                else:
+                    Logger.error("error: {} {}; trying to import a project, rolling back database insert".format(type(e), e))
+                if folder is not None and os.path.isdir(folder):
+                    shutil.rmtree(folder)
+                raise e
+
+    def _free_import_pair(self, unix_name, name):
+        """The first ``(unix_name, name)`` free on disk and in the database
+        (trash included): as given, then ``-NNN`` and `` (N)`` together, as
+        :meth:`duplicate` does; the name cut to :data:`SCRIPT_NAME_MAX` (D10)."""
+        candidate_unix, candidate_name = unix_name, name
+        i = 0
+        while (os.path.lexists(os.path.join(self.projects_path, candidate_unix))
+               or not self._is_name_available(candidate_unix, candidate_name)):
+            i += 1
+            suffix = f' ({i})'
+            candidate_unix = f'{unix_name}-{i:03d}'
+            candidate_name = name[:SCRIPT_NAME_MAX - len(suffix)].rstrip() + suffix
+        return candidate_unix, candidate_name
+
     def export(self, uuid):
         """Write a project and its media into one stored zip in the exports folder.
 
@@ -1233,8 +1336,8 @@ class CuemsDBProject(StringSanitizer):
         """
         started = time.monotonic()
         part = None
+        space = None
         part_lock = None
-        token = object()
         try:
             try:
                 project = Project.get(Project.uuid == uuid)
@@ -1271,19 +1374,16 @@ class CuemsDBProject(StringSanitizer):
                      for name in media_names}
             script_size = os.path.getsize(project_path)
             need = script_size + sum(sizes.values())
-            with _exports_lock:
-                # The others first, then the free space: a byte they write in
-                # between is counted twice (refuses a little early), never not at all.
-                others = sum(max(0, other[0] - self._export_written(other[1]))
-                             for other in _exports_running.values())
-                usage = shutil.disk_usage(folder)
-                reserve = max(EXPORT_MIN_RESERVE, usage.total // EXPORT_RESERVE_FRACTION)
-                if usage.free - others - need < reserve:
-                    self._refuse_export(
-                        f'No space to export "{project.name}": needs {need / _GIB:.1f} GiB, '
-                        f'{usage.free / _GIB:.1f} GiB free in {folder}, '
-                        f'{reserve / _GIB:.1f} GiB kept in reserve')
-                _exports_running[token] = [need, None]
+            try:
+                # What is written is what the .part holds: ``part`` is set
+                # below, and the closure reads it when an other check asks.
+                space = CuemsSpace.claim(folder, need, export_reserve,
+                                         written=lambda: self._export_written(part))
+            except CuemsSpace.NoSpace as e:
+                self._refuse_export(
+                    f'No space to export "{project.name}": needs {need / _GIB:.1f} GiB, '
+                    f'{e.free / _GIB:.1f} GiB free in {folder}, '
+                    f'{e.reserve / _GIB:.1f} GiB kept in reserve')
 
             stem = unix_name.encode()[:EXPORT_PART_NAME_BYTES].decode('utf-8', 'ignore')
             # Locked until this export ends: the start-up sweep of another editor
@@ -1297,7 +1397,6 @@ class CuemsDBProject(StringSanitizer):
                     break
                 os.close(part_lock)
                 part_lock = None
-            _exports_running[token][1] = part
             Logger.debug('exporting project {} to {}'.format(unix_name, part))
 
             with zipfile.ZipFile(part, 'w', compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
@@ -1328,8 +1427,7 @@ class CuemsDBProject(StringSanitizer):
             Logger.error("error: {} {}; exporting project".format(type(e), e))
             raise e
         finally:
-            with _exports_lock:
-                _exports_running.pop(token, None)
+            CuemsSpace.release(space)
             if part is not None and os.path.lexists(part):
                 try:
                     os.remove(part)
@@ -1559,7 +1657,7 @@ class CuemsDBProject(StringSanitizer):
             _NOT_REACHED.pop(plan.project_uuid, None)
         return report
 
-    def _verify_media_row(self, row, path, legacy, report=None):
+    def _verify_media_row(self, row, path, legacy, report=None, stop=None):
         """Probe *path* once and make *row* match it. Returns ``True`` when the
         row was written.
 
@@ -1582,6 +1680,8 @@ class CuemsDBProject(StringSanitizer):
         except OSError as e:
             Logger.warning(f'could not check {name}: {e}')
             return False
+        if stop:
+            stop()      # a probe a GO killed says nothing about the file: no mark, no write (D19)
         if (st1.st_size, st1.st_mtime_ns) != (st2.st_size, st2.st_mtime_ns):
             report.setdefault('in_copy', []).append(name)
             Logger.warning(f'{name} changed while it was being checked (still being '
@@ -1657,17 +1757,25 @@ class CuemsDBProject(StringSanitizer):
             'total_files': total,
         }
 
-    def add_media_relations(self, project, project_object):
+    def add_media_relations(self, project, project_object, allow_missing=False):
         """Create ``ProjectMedia`` join rows for all media referenced by *project_object*.
 
         Args:
             project: ``Project`` ORM instance.
             project_object: ``CuemsScript`` object whose ``get_media_filenames()``
                 returns the set of ``unix_name`` strings to link.
+            allow_missing: ``True`` (the import, 1amfwm7kcjp D9): a file the
+                library does not know gets a row with no media and its name,
+                the state a delete for good leaves, healed by a later upload
+                of that name. ``False`` (default): such a file raises, as
+                before.
         """
         media_filenames_list = project_object.get_media_filenames()
         for media_name in media_filenames_list:
-            media = Media.get(Media.unix_name == media_name)
+            if allow_missing:
+                media = Media.get_or_none(Media.unix_name == media_name)
+            else:
+                media = Media.get(Media.unix_name == media_name)
             ProjectMedia.create(project=project, media=media, media_filename=media_name)
 
     def update_media_relations(self, project, project_object):
