@@ -206,10 +206,30 @@ def _in_line(library, video_seconds=90.0, video_size=10, audio_seconds=30.0, aud
 
 
 def _refresh(mgr, uuid, engine='none', clock=time.monotonic):
+    """The check before a load, the engine answering *engine*: ``none``,
+    ``loaded``, ``running``, or ``silent`` (no answer)."""
+    word = {'none': 'none', 'loaded': 'loaded', 'running': 'running', 'silent': None}[engine]
+
+    async def engine_status():
+        return word
+    return asyncio.run(call_refresh(mgr, uuid, engine_status, clock=clock))
+
+
+def call_refresh(db, uuid, engine_status, clock=time.monotonic, executor=None):
+    """``refresh_media_before_load`` with *engine_status* (the engine's word,
+    1amfwm7kc5g). On the code before it the function took ``engine_running``,
+    fed by the mapping ``_engine_running`` made; that is what is passed there,
+    so the tests that do not depend on the change still run on it (step 1 of
+    the plan; removed with step 3)."""
+    import inspect
+    if 'engine_status' in inspect.signature(r.refresh_media_before_load).parameters:
+        return r.refresh_media_before_load(db, uuid, executor=executor,
+                                           engine_status=engine_status, clock=clock)
+
     async def engine_running():
-        return {'none': False, 'running': True, 'silent': None}[engine]
-    return asyncio.run(r.refresh_media_before_load(mgr, uuid, executor=None,
-                                                   engine_running=engine_running, clock=clock))
+        return {'running': True, 'none': False}.get(await engine_status())
+    return r.refresh_media_before_load(db, uuid, executor=executor,
+                                       engine_running=engine_running, clock=clock)
 
 
 def _idx_header(size, mtime, frames=10, version=1, magic=b'CXID'):
@@ -638,6 +658,38 @@ class TestRefresh:
             assert (mr['complete'], mr['reason']) == (False, reason)
             assert mr['unverified'] == ['file_video.ext']
 
+    # 1amfwm7kc5g: the engine's three words, and no answer (AC1, AC2)
+
+    def test_a_loaded_stopped_project_is_checked_like_none(self, library):
+        _in_line(library)
+        _write(library, 'file_video.ext', 11)                 # replaced by hand
+        fake = FakeProbe({'file_video.ext': probe(120.0, (1280, 720))})
+        with mock.patch.object(p, 'probe_media', fake), \
+                mock.patch.object(r.Logger, 'info') as info:
+            report = _refresh(_mgr(library), _uuid(library), engine='loaded')
+        assert fake.calls == ['file_video.ext']
+        assert _row(library, 'file_video.ext').file_size == 11
+        assert _row(library, 'file_video.ext').duration == tc(120.0)
+        assert report['skipped'] is None and not report.get('show_running')
+        mr = report['media_report']
+        assert (mr['complete'], mr['reason']) == (True, None)
+        said = ' '.join(str(c.args[0]) for c in info.call_args_list)
+        assert 'loaded' in said
+        assert 'did not answer' not in said
+
+    def test_only_no_answer_says_the_engine_did_not_answer(self, library):
+        for engine in ('running', 'silent', 'loaded', 'none'):
+            _in_line(library)
+            _write(library, 'file_video.ext', 11)
+            fake = FakeProbe({'file_video.ext': probe(120.0, (1280, 720))})
+            with mock.patch.object(p, 'probe_media', fake), \
+                    mock.patch.object(r.Logger, 'info') as info:
+                report = _refresh(_mgr(library), _uuid(library), engine=engine)
+            said = ' '.join(str(c.args[0]) for c in info.call_args_list)
+            assert ('the engine did not answer' in said) is (engine == 'silent'), (engine, said)
+            assert bool(report.get('show_running')) is (engine == 'running'), engine
+            p.reset_refresh_marks()
+
     def test_the_deadline_stops_reports_incomplete_and_the_next_load_continues(self, library):
         _in_line(library)
         _set_row(library, 'file_video.ext', file_size=None)
@@ -682,13 +734,10 @@ class TestOneRefreshPerProject:
                 return {'project_uuid': uuid, 'context': context}
 
         async def both():
-            async def engine_running():
-                return False
-            return await asyncio.gather(
-                r.refresh_media_before_load(SlowDB(), 'u1', executor=None,
-                                            engine_running=engine_running),
-                r.refresh_media_before_load(SlowDB(), 'u1', executor=None,
-                                            engine_running=engine_running))
+            async def engine_status():
+                return 'none'
+            return await asyncio.gather(call_refresh(SlowDB(), 'u1', engine_status),
+                                        call_refresh(SlowDB(), 'u1', engine_status))
 
         first, second = asyncio.run(both())
         assert calls == ['u1']
@@ -827,6 +876,73 @@ class TestProjectReady:
         assert [f['type'] for f in frames] == ['project_ready', 'media_check_report']
         user.server.send_to_project_sessions.assert_awaited_once()
         assert user.server.send_to_project_sessions.await_args.kwargs.get('skip') is user
+
+    # 1amfwm7kc5g D8: a load the check knows would meet a running show is
+    # refused by the editor at once (AC4b); the engine would refuse it without
+    # a reply, and the session would wait its 25 s timeout with no report.
+
+    def _refused_frames(self, user):
+        sent = []
+
+        async def engine(action, action_uuid, command, query_mode=False):
+            sent.append(command['action'])
+            if command['action'] == 'project_status':
+                return {'status': 'running', 'project_uuid': 'other', 'project_unix_name': 'x'}
+            return 'OK'
+
+        async def run():
+            user.server.event_loop = asyncio.get_running_loop()
+            with mock.patch.object(user, 'comunicate_with_engine', side_effect=engine):
+                await user.project_ready('u1', 'project_ready')
+            frames = []
+            while not user.outgoing.empty():
+                frames.append(json.loads(await user.outgoing.get()))
+            return frames
+
+        return asyncio.run(run()), sent
+
+    @staticmethod
+    def _report(reason='engine_running'):
+        return {'project_uuid': 'u1', 'context': 'ready', 'complete': False, 'reason': reason,
+                'files': [], 'unverified': ['file_video.ext'], 'total_files': 0}
+
+    def test_d8_a_show_running_at_the_check_refuses_the_load_at_once(self):
+        project_db = mock.Mock()
+        project_db.get_project_unix_name.return_value = 'proj1'
+        project_db.plan_media_refresh.return_value = mock.Mock(has_work=True, checks=[], to_index=[], to_period=[])
+        project_db.media_report.return_value = self._report()
+        user = self._user(project_db)
+        frames, sent = self._refused_frames(user)
+        assert 'project_ready' not in sent, sent
+        assert [f['type'] for f in frames] == ['error', 'media_check_report'], frames
+        error = frames[0]
+        assert (error['uuid'], error['action']) == ('u1', 'project_ready')
+        assert 'show is running' in error['value']
+        assert frames[1]['value']['reason'] == 'engine_running'
+
+    def test_d8_a_check_cut_by_a_go_refuses_the_load_at_once(self):
+        project_db = mock.Mock()
+        project_db.get_project_unix_name.return_value = 'proj1'
+        user = self._user(project_db)
+        cut = {'show_running': True, 'media_report': self._report(), 'skipped': None}
+        import cuemseditor.CuemsWsUser as wsu
+        with mock.patch.object(wsu, 'refresh_media_before_load', mock.AsyncMock(return_value=cut)):
+            frames, sent = self._refused_frames(user)
+        assert 'project_ready' not in sent, sent
+        assert [f['type'] for f in frames] == ['error', 'media_check_report'], frames
+        assert (frames[0]['uuid'], frames[0]['action']) == ('u1', 'project_ready')
+
+    def test_d8_a_report_without_a_show_lets_the_load_go_on(self):
+        project_db = mock.Mock()
+        project_db.get_project_unix_name.return_value = 'proj1'
+        user = self._user(project_db)
+        done = {'show_running': False, 'skipped': None,
+                'media_report': dict(self._report(None), complete=True, unverified=[])}
+        import cuemseditor.CuemsWsUser as wsu
+        with mock.patch.object(wsu, 'refresh_media_before_load', mock.AsyncMock(return_value=done)):
+            frames, sent = self._refused_frames(user)
+        assert sent == ['project_ready']
+        assert [f['type'] for f in frames] == ['project_ready', 'media_check_report']
 
     def test_the_project_frame_goes_first_at_open(self):
         project_db = mock.Mock()
