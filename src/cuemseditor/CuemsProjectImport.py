@@ -25,18 +25,14 @@ the one import slot is ``CuemsWsServer.ImportSlot``. Design: cuems-RELATIONS
 layout: ``docs/project-archive.md``.
 """
 import asyncio
-import contextlib
 import copy
 import functools
 import hashlib
 import json
 import os
 import shutil
-import signal
 import stat
 import struct
-import subprocess
-import threading
 import unicodedata
 import uuid
 import zipfile
@@ -54,6 +50,7 @@ from cuemsutils.xml.Parsers import CuemsParser
 from cuemsutils.xml.XmlReaderWriter import XmlReaderWriter
 
 from cuemseditor import CuemsSpace
+from cuemseditor.CuemsGoWatch import Cut, Stop, lowest_priority, then_close_db, watch
 from cuemseditor.CuemsErrors import ProjectImportError
 from cuemseditor.CuemsDBModel import Media, Project, ProjectMedia
 from cuemseditor.CuemsDBMedia import MediaType, is_indexed_video
@@ -77,17 +74,10 @@ MAX_DIRECTORY_BYTES = 4 * 1024 ** 2
 MAX_ENTRIES = 10_000
 #: A ``progress`` frame at least this often while the editor works (review row 7).
 HEARTBEAT_S = 5
-#: D19: a GO has total priority. The engine is asked this often for as long as the
-#: import runs; once it refuses, the program the import is waiting for is killed,
-#: and again every :data:`KILL_S` until the import is over.
-WATCH_S = 1
-KILL_S = 0.1
-#: D19: the import's own work, and the programs it starts, run at the lowest
-#: priority: CPU niceness 19, and the last level of the best-effort I/O class
-#: (not ``idle``: a starved builder runs into its timeout and leaves a media
-#: without its sidecars).
-NICE = 19
-IONICE = ('-c', '2', '-n', '7')
+#: D19: how often the engine is asked while the import runs, how often the
+#: program in hand is killed after a refusal, and the lowest priority:
+#: ``CuemsGoWatch`` (``WATCH_S``, ``KILL_S``, ``NICE``, ``IONICE``), shared with
+#: the media check before a load (1amfwm7kc5g D5).
 #: No frame from the browser for this long during the upload: I7.
 UPLOAD_STALL_S = 120
 #: A ticket not used within this many seconds is void and frees the slot.
@@ -784,59 +774,14 @@ def _ask(status, accept_loaded):
         raise _Stop(refusal)
 
 
-class _Stop(Exception):
-    """A later check refused: the import stops there (D4)."""
+#: A later check refused, or the watcher saw a refusal: the import stops there
+#: (D4, D19).
+_Stop = Stop
 
 
-def _children_of(tid):
-    """The processes one thread of this process started and has not reaped (Linux)."""
-    try:
-        with open(f'/proc/self/task/{tid}/children') as f:
-            return [int(pid) for pid in f.read().split()]
-    except OSError as e:
-        Logger.warning(f'import: cannot list the programs to stop ({type(e).__name__}: {e})')
-        return []
-
-
-class _Cut:
-    """D19: the refusal that ends the import as soon as it is seen (a GO has total
-    priority), and the two ways to end the work in hand: :meth:`check`, called
-    between steps and between pieces, and :meth:`kill_programs`, for the program
-    the import's thread is waiting for. Only inside :meth:`programs` is anything
-    killed, and only what that thread started: never another upload's builder."""
-
-    def __init__(self):
-        self.reason = None
-        self._thread = None
-        self._lock = threading.Lock()
-
-    def check(self):
-        if self.reason is not None:
-            raise _Stop(self.reason)
-
-    @contextlib.contextmanager
-    def programs(self):
-        """While inside, what the calling thread starts may be killed. The code
-        run inside must call :meth:`check` before it commits: a killed builder
-        only logs its failure."""
-        with self._lock:
-            self._thread = threading.get_native_id()
-        try:
-            yield
-        finally:
-            with self._lock:
-                self._thread = None
-
-    def kill_programs(self):
-        with self._lock:
-            if self._thread is None:
-                return
-            for pid in _children_of(self._thread):
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    continue
-                Logger.info(f'import: killed the program {pid}')
+def _Cut():
+    """D19: the import's :class:`CuemsGoWatch.Cut` (its log lines start ``import:``)."""
+    return Cut('import')
 
 
 def _extract(zf, info, path, md5_hex, stop=None):
@@ -1109,31 +1054,6 @@ def is_project_upload(value):
     return isinstance(value, dict) and value.get('type') == 'PROJECT'
 
 
-def _lowest_priority():
-    """For the calling thread only: Linux keeps the niceness and the I/O
-    priority per thread, and what the thread starts inherits both. A thread
-    without privileges cannot raise them again, so it must die with its import.
-    A failure is logged and the import runs at the usual priority."""
-    tid = threading.get_native_id()
-    try:
-        os.setpriority(os.PRIO_PROCESS, tid, NICE)
-        subprocess.run(['ionice', *IONICE, '-p', str(tid)], check=True, capture_output=True,
-                       timeout=5)
-    except (OSError, subprocess.SubprocessError) as e:
-        Logger.warning(f'import: the priority was not lowered ({type(e).__name__}: {e})')
-
-
-def _then_close_db(work):
-    """*work*, then the database connection this thread opened for itself
-    (peewee keeps one per thread, and this thread ends here)."""
-    try:
-        return work()
-    finally:
-        database = Media._meta.database
-        if not database.is_closed():
-            database.close()
-
-
 class ImportSession:
     """The ``/upload`` socket of one import, from its first frame to its end.
 
@@ -1145,7 +1065,7 @@ class ImportSession:
     communicator with no socket of the user's (N9), while a timer of the
     session's own sends a ``progress`` frame at least every
     :data:`HEARTBEAT_S` seconds (review row 7). For as long as the import runs
-    the engine is also asked every :data:`WATCH_S` seconds, and a GO ends at
+    the engine is also asked every ``CuemsGoWatch.WATCH_S`` seconds, and a GO ends at
     once the work in hand (``_watch``, ``_Cut``). The zip's writes and MD5, and
     :func:`import_archive`, run in one thread made for the import, at the lowest
     priority (D19). The slot is freed and the staging removed whatever happens.
@@ -1201,7 +1121,7 @@ class ImportSession:
         heartbeat = None
         # D19: one thread for the whole import, made for it, at the lowest priority.
         self.thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix='import',
-                                         initializer=_lowest_priority)
+                                         initializer=functools.partial(lowest_priority, 'import'))
         try:
             if not await self._receive(zip_path, record.size):
                 return
@@ -1229,40 +1149,20 @@ class ImportSession:
         await self._send({'close': True})
 
     async def _watch(self, record, over):
-        """D19: asks the engine every :data:`WATCH_S` seconds for as long as the
-        import runs. At the first refusal (a GO; a load that was not accepted)
-        it ends the work in hand: the receive and the import's thread see
-        :attr:`cut` at their next check, and the program that thread waits for
-        is killed, again every :data:`KILL_S` until the import is over (a
-        registration starts more than one). No answer stops nothing here: the
-        check before each write asks again. Ended by *over*, never cancelled in
-        the middle of a question."""
-        wait = WATCH_S
-        while True:
-            try:
-                await asyncio.wait_for(over.wait(), wait)
-                return
-            except asyncio.TimeoutError:
-                pass
-            if self.cut.reason is None:
-                try:
-                    status = await record.owner._engine_status()
-                except Exception as e:
-                    Logger.warning(f'import: no answer from the engine ({type(e).__name__}: {e})')
-                    continue
-                if status is None or over.is_set():
-                    continue
-                self.cut.reason = import_refusal(status, record.accept_loaded)
-                if self.cut.reason is None:
-                    continue
-                Logger.info(f'import: stopping now: {self.cut.reason}')
-                wait = KILL_S
-            self.cut.kill_programs()
+        """D19: :func:`CuemsGoWatch.watch` for as long as the import runs. At the
+        first refusal (a GO; a load that was not accepted) it ends the work in
+        hand: the receive and the import's thread see :attr:`cut` at their next
+        check, and the program that thread waits for is killed until the import
+        is over. No answer stops nothing here: the check before each write asks
+        again. Ended by *over*, never cancelled in the middle of a question."""
+        await watch(lambda: record.owner._engine_status(),
+                    lambda status: import_refusal(status, record.accept_loaded),
+                    self.cut, over, 'import')
 
     async def _at_lowest_priority(self, work):
         """*work* in the import's thread, at the lowest priority (D19); the
         editor's other threads keep theirs."""
-        return await self.loop.run_in_executor(self.thread, _then_close_db, work)
+        return await self.loop.run_in_executor(self.thread, then_close_db, work)
 
     async def _receive(self, path, size):
         """The zip, frame by frame, each answered ``ready``; ``True`` once

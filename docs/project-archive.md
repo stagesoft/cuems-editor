@@ -136,14 +136,15 @@ existed, and takes nothing out of the trash); a failure leaves what was added an
    frame during the transfer is I7 (`_receive`). The editor compares the size and the MD5 (I7), asks the rule of D3 again
    (D4), and imports.
 
-**A GO has total priority** (D19). For as long as the import runs the editor asks the engine every second (`WATCH_S`,
-`_watch`): a show running, or a project loaded without the operator's acceptance, ends the import **at once**, with I9
-(in the middle of the upload the answer to a frame is the fatal error). The work in hand is cut, not finished:
+**A GO has total priority** (D19). For as long as the import runs the editor asks the engine every second
+(`CuemsGoWatch.WATCH_S`, `CuemsGoWatch.watch`, shared with the media check before a load): a show running, or a
+project loaded without the operator's acceptance, ends the import **at once**, with I9 (in the middle of the upload the
+answer to a frame is the fatal error). The work in hand is cut, not finished:
 
 | Work in hand | How it ends |
 |---|---|
 | the upload | no further piece is taken |
-| reading the archive, hashing a library file, extracting a media | at the next piece of 1 MiB (`_Cut.check`) |
+| reading the archive, hashing a library file, extracting a media | at the next piece of 1 MiB (`CuemsGoWatch.Cut.check`) |
 | the script's check: its copy, then reading, parsing, validation | the copy at its next piece of 1 MiB. The other three are Python in the import's thread and cannot be cut: the one in hand ends, the next does not start (`_read_script`). Their time grows with the script, bounded by `MAX_PROJECT_BYTES` (8 MiB). Measured on an N97: no step above 0.2 s for a 56 kB script, 1.8 s for 1.1 MB, 18 s for 6.4 MB of DMX cues; at the limit, about 23 s by extrapolation |
 | a file's registration | the program it waits for (`ffmpeg`, `ffprobe`, `audiowaveform`, the video indexer) is killed, again every 0.1 s (`KILL_S`) for the ones that follow; `CuemsDBMedia.new` asks between its steps, and gives the file up with its usual rollback: no file, no sidecar, no row. Only what the import's own thread started is killed (`/proc/self/task/<tid>/children`), never the builder of a media upload running beside it |
 | preparing the project | its probes are killed, no other file is probed and no project is created. A probe the cut killed marks nothing: the library file is checked again at the next load or save |
@@ -157,7 +158,7 @@ import (I4). Besides the Python steps above, one step cannot be cut: when `media
 staging, the move into it is a copy, and the cut takes effect when it ends.
 
 **Lowest priority** (D19). The upload's writes and MD5, and `import_archive`, run in one thread made for each import, at
-CPU niceness 19 and the last level of the best-effort I/O class (`_lowest_priority`); `ffmpeg`, `ffprobe`,
+CPU niceness 19 and the last level of the best-effort I/O class (`CuemsGoWatch.lowest_priority`); `ffmpeg`, `ffprobe`,
 `audiowaveform` and the video indexer inherit both. The editor's other threads, media uploads included, keep their
 priority.
 

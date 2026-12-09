@@ -32,6 +32,7 @@ from cuemsutils.tools import media_sidecars as ms
 
 import cuemseditor.CuemsDBMedia as m
 import cuemseditor.CuemsDBProject as p
+import cuemseditor.CuemsGoWatch as gw
 import cuemseditor.CuemsWsServer as srv
 import cuemseditor.CuemsWsUser as wsu
 from cuemseditor.cli import get_settings
@@ -625,7 +626,7 @@ class TestUploadSession:
 
 class TestLaterChecks:
     def test_17_a_show_that_starts_at_the_second_file_stops_the_import_I9(self, env, monkeypatch):
-        monkeypatch.setattr(_imp(), 'WATCH_S', 3600)         # only the checks before each write
+        monkeypatch.setattr(gw, 'WATCH_S', 3600)         # only the checks before each write
         data = the_zip(env)
         # end of upload; file 1 before its extraction and before its registration (R1);
         # file 2 before its extraction
@@ -727,7 +728,7 @@ class SaysNow(FakeOwner):
 
 def _watching(monkeypatch, every=0.05):
     imp = _imp()
-    monkeypatch.setattr(imp, 'WATCH_S', every)
+    monkeypatch.setattr(gw, 'WATCH_S', every)
     return imp
 
 
@@ -738,8 +739,8 @@ async def _asked_again(owner):
 
 class TestStopsOnGo:
     def test_d19_the_engine_is_asked_every_second(self):
-        assert 0 < _imp().WATCH_S <= 1
-        assert 0 < _imp().KILL_S <= 0.2
+        assert 0 < gw.WATCH_S <= 1
+        assert 0 < gw.KILL_S <= 0.2
 
     @pytest.mark.parametrize('word,accept,reason', [('running', False, I3), ('running', True, I3),
                                                     ('loaded', False, I5)],
