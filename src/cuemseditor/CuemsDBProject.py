@@ -525,20 +525,26 @@ def mark_period_failed(path):
         _PERIOD_FAILED_MARKS.add(key)
 
 
-def write_loop_periods(paths, deadline, clock=time.monotonic):
+def write_loop_periods(paths, deadline, clock=time.monotonic, stop=None):
     """Write the ``.period`` sidecar of each file in *paths*, one at a time, each
     within what is left before *deadline* (a *clock* value), at most
     ``LOOP_PERIOD_LOAD_BUDGET_S`` per file (869ejxng3 + 1amfwm7e6cw, D14).
 
     A file whose period cannot be computed is marked and not retried until it
     changes; a file not reached, or cut by the deadline, is tried at the next
-    load. The nodes compute what is missing themselves. Never raises.
+    load. The nodes compute what is missing themselves. Never raises, but for
+    *stop*: called before each file, before a computed period is written, and
+    before a failure is marked, it raises to end the work (a GO, 1amfwm7kc5g:
+    the ``ffprobe`` it killed says nothing about the file, so nothing is marked
+    and nothing is written after it).
 
     Returns:
         ``dict``: ``periods`` written, ``period_failed``, ``period_not_reached``.
     """
     out = {'periods': 0, 'period_failed': 0, 'period_not_reached': 0}
     for i, path in enumerate(paths):
+        if stop:
+            stop()
         left = deadline - clock()
         if left <= 0.5:
             out['period_not_reached'] = len(paths) - i
@@ -547,6 +553,8 @@ def write_loop_periods(paths, deadline, clock=time.monotonic):
             break
         try:
             p = media_sidecars.loop_period(path, budget_s=min(left, LOOP_PERIOD_LOAD_BUDGET_S))
+            if stop:
+                stop()
             media_sidecars.write_period(path, p)
             out['periods'] += 1
             Logger.info(f'loop period of {os.path.basename(path)}: {p.num}/{p.den} = '
@@ -557,6 +565,8 @@ def write_loop_periods(paths, deadline, clock=time.monotonic):
                         'limit; left for the next load')
             break
         except Exception as e:
+            if stop:
+                stop()
             out['period_failed'] += 1
             mark_period_failed(path)
             Logger.warning(f'loop period of {os.path.basename(path)} failed '
@@ -1621,11 +1631,14 @@ class CuemsDBProject(StringSanitizer):
                               and media_sidecars.read_period(path) is None)
         return check
 
-    def verify_media_files(self, plan, deadline, clock=time.monotonic):
+    def verify_media_files(self, plan, deadline, clock=time.monotonic, stop=None):
         """Step 2: re-probe each changed or legacy file and correct its row.
 
         Stops at *deadline* (a *clock* value); the files not reached go first
-        at the next load. One file that fails is logged and skipped.
+        at the next load. One file that fails is logged and skipped. *stop*,
+        called before each file, after each probe and before a failure is
+        counted, raises to end the work (a GO, 1amfwm7kc5g): a probe it killed
+        marks nothing and writes nothing.
 
         Returns:
             ``dict`` of file-name lists: ``verified``, ``changed``,
@@ -1639,13 +1652,17 @@ class CuemsDBProject(StringSanitizer):
             if clock() >= deadline:
                 report['not_reached'].append(check.file_name)
                 continue
+            if stop:
+                stop()
             row = Media.get_or_none(Media.unix_name == check.file_name)
             if row is None:
                 continue
             try:
                 self._verify_media_row(row, check.path, legacy=(check.state == 'legacy'),
-                                       report=report)
+                                       report=report, stop=stop)
             except Exception as e:
+                if stop:
+                    stop()
                 report['failed'].append(check.file_name)
                 Logger.error(f'could not verify {check.file_name}: {type(e).__name__}: {e}')
         if report['not_reached']:

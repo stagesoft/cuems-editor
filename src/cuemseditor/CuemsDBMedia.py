@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileContributor: Ion Reguera <ion@stagelab.coop>
 import asyncio
+import contextlib
 import json
 import os
 import math
@@ -23,6 +24,7 @@ from cuemsutils.tools.media_sidecars import (  # noqa: F401  (re-exported: Cuems
 from cuemsutils.log import logged, Logger
 from cuemsutils.helpers import new_datetime
 
+from cuemseditor import CuemsGoWatch as _go_watch
 from cuemseditor.CuemsDBModel import Project, Media, ProjectMedia
 from cuemseditor.CuemsErrors import *
 
@@ -209,28 +211,54 @@ def is_indexed_video(file_name):
     return os.path.splitext(file_name)[1].lower() in INDEXED_VIDEO_EXTENSIONS
 
 
-async def run_video_indexer(file_path, timeout=VIDEO_INDEXER_TIMEOUT):
+async def run_video_indexer(file_path, timeout=VIDEO_INDEXER_TIMEOUT, stop=None,
+                            low_priority=False):
     """Run ``cuems-videoindexer`` on *file_path* as an asyncio subprocess (no
     executor thread is held while it works).
 
     Success is the exit code AND an index the videocomposer will accept, not
     "an .idx file exists": a stale one exists too. Never raises.
+
+    *stop* (an ``asyncio.Event``, the media check before a load, 1amfwm7kc5g):
+    once set, the indexer is killed and its ``<idx>.tmp`` removed (it writes
+    there, then renames, so an old ``.idx`` stays as it was); returns ``None``,
+    which is neither a success nor a failure of the file. *low_priority* runs it
+    at ``CuemsGoWatch.NICE`` / ``IONICE`` (D4; ``nice`` and ``ionice`` exec it,
+    so the pid is the indexer's).
     """
     exe = shutil.which(VIDEO_INDEXER)
     if not exe:
         Logger.warning(f'{VIDEO_INDEXER} is not installed: cannot rebuild the index of '
                        f'{file_path}')
         return False
+    command = [exe, file_path]
+    if low_priority:
+        command = ['nice', '-n', str(_go_watch.NICE), 'ionice', *_go_watch.IONICE, *command]
     try:
         proc = await asyncio.create_subprocess_exec(
-            exe, file_path, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        work = asyncio.ensure_future(proc.communicate())
+        stopped = asyncio.ensure_future(stop.wait()) if stop is not None else None
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout)
-        except asyncio.TimeoutError:
+            await asyncio.wait({work, stopped} - {None}, timeout=timeout,
+                               return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            if stopped is not None:
+                stopped.cancel()
+        if not work.done():
             proc.kill()
             await proc.wait()
+            await work
+            if stop is not None and stop.is_set():
+                tmp = video_index_path(file_path) + '.tmp'
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(tmp)
+                Logger.info(f'{VIDEO_INDEXER} stopped for {file_path}: a show started; '
+                            'its index is rebuilt at the next load')
+                return None
             Logger.warning(f'{VIDEO_INDEXER} timed out after {timeout}s for {file_path}')
             return False
+        out, _ = work.result()
     except Exception as e:
         Logger.warning(f'{VIDEO_INDEXER} could not run for {file_path}: {type(e).__name__}: {e}')
         return False

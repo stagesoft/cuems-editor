@@ -216,20 +216,10 @@ def _refresh(mgr, uuid, engine='none', clock=time.monotonic):
 
 
 def call_refresh(db, uuid, engine_status, clock=time.monotonic, executor=None):
-    """``refresh_media_before_load`` with *engine_status* (the engine's word,
-    1amfwm7kc5g). On the code before it the function took ``engine_running``,
-    fed by the mapping ``_engine_running`` made; that is what is passed there,
-    so the tests that do not depend on the change still run on it (step 1 of
-    the plan; removed with step 3)."""
-    import inspect
-    if 'engine_status' in inspect.signature(r.refresh_media_before_load).parameters:
-        return r.refresh_media_before_load(db, uuid, executor=executor,
-                                           engine_status=engine_status, clock=clock)
-
-    async def engine_running():
-        return {'running': True, 'none': False}.get(await engine_status())
+    """``refresh_media_before_load`` with *engine_status*, the engine's word
+    (1amfwm7kc5g)."""
     return r.refresh_media_before_load(db, uuid, executor=executor,
-                                       engine_running=engine_running, clock=clock)
+                                       engine_status=engine_status, clock=clock)
 
 
 def _idx_header(size, mtime, frames=10, version=1, magic=b'CXID'):
@@ -976,10 +966,11 @@ class TestProjectReady:
                     raise value
                 return value
             with mock.patch.object(user, 'comunicate_with_engine', side_effect=engine):
-                return await user._engine_running()
+                return await user._engine_status()
 
-        assert asyncio.run(ask({'status': 'running', 'project_uuid': 'x'})) is True
-        assert asyncio.run(ask({'status': 'none', 'project_uuid': ''})) is False
+        assert asyncio.run(ask({'status': 'running', 'project_uuid': 'x'})) == 'running'
+        assert asyncio.run(ask({'status': 'loaded', 'project_uuid': 'x'})) == 'loaded'
+        assert asyncio.run(ask({'status': 'none', 'project_uuid': ''})) == 'none'
         assert asyncio.run(ask(RuntimeError('timeout'))) is None
         assert asyncio.run(ask('OK')) is None
 
