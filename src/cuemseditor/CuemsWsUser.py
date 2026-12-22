@@ -18,6 +18,9 @@ from cuemseditor import CuemsProjectImport
 from cuemseditor.CuemsProjectImport import import_refusal
 
 TIMEOUT = 25  # TODO: make it configurable, or get from settings
+#: The load refused by the editor when its media check saw a show running
+#: (1amfwm7kc5g D8); the engine refuses it too, but without a reply.
+SHOW_RUNNING_REFUSAL = 'A show is running: stop it before loading a project'
 
 functionNameAsString = lambda n=0: sys._getframe(n + 1).f_code.co_name
 
@@ -286,6 +289,11 @@ class CuemsWsUser():
         reply, the media check's ``media_check_report`` goes to this session
         and to every other session on the project.
 
+        When the check saw a show running (at its question, or a GO during
+        its work), the load is refused here at once with an action error and
+        the report follows it: the engine would refuse it without a reply, and
+        the session would wait :data:`TIMEOUT` seconds (1amfwm7kc5g D8).
+
         Args:
             project_uuid: UUID string of the project to arm.
             action: Action name from the WebSocket frame (echoed in the reply).
@@ -294,6 +302,13 @@ class CuemsWsUser():
         try:
             unix_name = await self.server.event_loop.run_in_executor(self.server.executor, self.server.db.project.get_project_unix_name, project_uuid)
             refresh = await self._refresh_media(project_uuid)
+            if refresh and refresh.get('show_running'):
+                Logger.info(f'project {project_uuid} not loaded: a show is running '
+                            '(seen by the media check)')
+                await self.notify_error_to_user(SHOW_RUNNING_REFUSAL, uuid=project_uuid,
+                                                action=action)
+                await self._send_media_report(refresh.get('media_report'))
+                return
             action_uuid = str(new_uuid())
             engine_command = {"action": functionNameAsString(), "action_uuid": action_uuid, "value": unix_name}
 
@@ -316,7 +331,7 @@ class CuemsWsUser():
         try:
             return await refresh_media_before_load(self.server.db.project, project_uuid,
                                                    executor=self.server.executor,
-                                                   engine_running=self._engine_running)
+                                                   engine_status=self._engine_status)
         except Exception as e:
             Logger.error(f'media check before loading {project_uuid} failed: '
                          f'{type(e).__name__}: {e}; loading with the stored values')
@@ -365,34 +380,18 @@ class CuemsWsUser():
             return
         await self._send_media_report(value)
 
-    async def _engine_running(self):
-        """``True`` while a show is running, ``False`` when not, ``None`` when
-        the engine does not answer (its ``project_status``)."""
-        action_uuid = str(new_uuid())
-        command = {"action": "project_status", "action_uuid": action_uuid}
-        try:
-            result = await self.comunicate_with_engine('project_status', action_uuid, command,
-                                                       query_mode=True)
-        except Exception as e:
-            Logger.info(f'project_status before the media check: {e}')
-            return None
-        status = result.get('status') if isinstance(result, dict) else None
-        return {'running': True, 'none': False}.get(status)
-
     async def _engine_status(self):
         """The engine's ``project_status`` word: ``'running'``, ``'loaded'`` or
         ``'none'``; ``None`` when it does not answer or says anything else.
-
-        ``_engine_running`` maps ``loaded`` to ``None`` (the media check treats
-        it as "no answer", 1amfwm7kc5g); the export guard needs the word.
-        """
+        The export and import guards and the media check before a load read it
+        (1amfwm7kc5g)."""
         action_uuid = str(new_uuid())
         command = {"action": "project_status", "action_uuid": action_uuid}
         try:
             result = await self.comunicate_with_engine('project_status', action_uuid, command,
                                                        query_mode=True)
         except Exception as e:
-            Logger.info(f'project_status before an export: {e}')
+            Logger.info(f'project_status: no answer ({e})')
             return None
         status = result.get('status') if isinstance(result, dict) else None
         return status if status in ('running', 'loaded', 'none') else None
