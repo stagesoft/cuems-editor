@@ -1,3 +1,16 @@
+cuems-editor (0.1.0rc1-10) bookworm; urgency=medium
+
+  * Merge rc1 into debian/bookworm (0.1.0rc1-10, PR #18).
+  * Media check before a load (1amfwm7kc5g): with a project loaded and
+    stopped the check now runs; it was skipped, and the log said that the
+    engine did not answer. A file replaced in the library is measured again
+    without unloading first. The check works at the lowest priority, and a
+    GO on the loaded project stops it.
+  * A load asked for while a show runs is refused at once, with its reason
+    (1amfwm7kc5g); before, the operator waited 25 s for a timeout.
+
+ -- Ion Reguera <ion@stagelab.coop>  Tue, 22 Dec 2026 18:35:31 +0100
+
 cuems-editor (0.1.0rc1-9) bookworm; urgency=medium
 
   * Merge rc1 into debian/bookworm (0.1.0rc1-9, PRs #15 and #16).

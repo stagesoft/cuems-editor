@@ -951,11 +951,3 @@ class TestEngineStatus:
         RuntimeError('timeout'), 'OK', None, {'status': 'other'}, {'status': None}, {}, 7])
     def test_status_is_none_for_anything_else(self, value):
         assert self._ask('_engine_status', value) is None
-
-    def test_20_engine_running_keeps_its_answers(self):
-        # the pin of tests/test_media_refresh.py:850-865, plus 'loaded' (N10, D19)
-        assert self._ask('_engine_running', {'status': 'running'}) is True
-        assert self._ask('_engine_running', {'status': 'none'}) is False
-        assert self._ask('_engine_running', {'status': 'loaded'}) is None
-        assert self._ask('_engine_running', RuntimeError('timeout')) is None
-        assert self._ask('_engine_running', 'OK') is None
