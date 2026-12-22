@@ -106,7 +106,8 @@ async def refresh_media_before_load(db_project, project_uuid, *, executor, engin
         A report ``dict`` whose ``media_report`` is the value of the
         ``media_check_report`` frame and whose ``show_running`` is true when the
         engine said ``running`` at step 0 or during the work, or ``None`` when
-        the check failed (logged). Never raises.
+        the check failed (logged). A check that failed after a ``running``
+        returns its report, with no ``media_report``. Never raises.
     """
     key = str(project_uuid)
     task, joined = _shared(_IN_PROGRESS, key,
@@ -195,6 +196,10 @@ async def _refresh(db, uuid, executor, engine_status, clock):
             Logger.debug(f'project {uuid}: no media file to measure')
         return report
     except Exception as e:
+        if report['show_running']:
+            Logger.error(f'project {uuid}: the media check before the load failed '
+                         f'({type(e).__name__}: {e}); a show is running')
+            return report       # the load is refused all the same (D8)
         Logger.error(f'project {uuid}: the media check before the load failed '
                      f'({type(e).__name__}: {e}); loading with the stored values')
         return None
@@ -215,6 +220,10 @@ async def _check_under_watch(db, uuid, plan, engine_status, deadline, clock, rep
             status = None
         if status is None:
             silent.append(status)
+        elif status == 'running':
+            # Kept here, not only at a cut: the answer may come once the work is
+            # over, when the watcher has nothing left to stop (D8).
+            report['show_running'] = True
         return status
 
     def refusal(status):

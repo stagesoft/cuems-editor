@@ -33,7 +33,8 @@ import pytest
 
 import cuemseditor.CuemsDBProject as p
 import cuemseditor.CuemsMediaRefresh as r
-from cuemseditor.CuemsDBMedia import PROBE_FAILED, MediaProbe, video_index_path
+from cuemseditor.CuemsDBMedia import (PROBE_FAILED, MediaProbe, run_video_indexer,
+                                      video_index_path)
 from cuemsutils.tools import media_sidecars as ms
 
 import test_media_refresh as t                     # noqa: E402  (tests/ is on sys.path)
@@ -371,3 +372,75 @@ def test_the_checks_work_runs_at_the_lowest_priority_in_its_own_thread(library, 
     assert _priority_of(threading.get_native_id()) == mine
     thread.join(10)
     assert not thread.is_alive()
+
+
+# ---------------------------------------------------------------------------
+# D8: a `running` the check has read is never lost (change review, 2026-12-22)
+# ---------------------------------------------------------------------------
+
+def test_a_running_answered_after_the_work_ended_still_refuses_the_load(library, fast_watch):
+    t._in_line(library)
+    t._write(library, 'file_video.ext', 11)
+    engine = Engine('loaded', delay_running=0.6)
+
+    def probe(path, timeout=None):
+        engine.go()
+        asked = engine.calls
+        assert _until(lambda: engine.calls > asked, 5)       # the question is out, unanswered
+        return t.probe(120.0, (1280, 720))
+
+    with mock.patch.object(p, 'probe_media', probe):
+        report = _check(library, engine)
+    assert len(engine.answered_running) == 1
+    assert t._row(library, 'file_video.ext').file_size == 11  # the work ended before the answer
+    assert report['media_report']['complete'] is True
+    assert report['show_running'] is True
+
+
+def test_a_failed_report_does_not_lose_the_running_show(library):
+    t._in_line(library)
+    t._write(library, 'file_video.ext', 11)
+    with mock.patch.object(p.CuemsDBProject, 'media_report', side_effect=OSError('unreadable')):
+        report = _check(library, Engine('running'))
+    assert report is not None
+    assert (report['show_running'], report['media_report']) == (True, None)
+
+
+def test_an_indexer_that_fails_as_the_go_comes_is_not_a_failure(library, tmp_path, monkeypatch):
+    clip, old_idx = _a_replaced_video(library)
+    bindir = tmp_path / 'failing'
+    bindir.mkdir()
+    script = bindir / 'cuems-videoindexer'
+    script.write_text(f'''#!{sys.executable}
+import os, sys
+path = sys.argv[1]
+open(os.path.join(os.path.dirname(path), 'indexes', os.path.basename(path) + '.idx.tmp'), 'wb').close()
+sys.exit(1)
+''')
+    script.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bindir}{os.pathsep}{os.environ.get("PATH", "")}')
+    tmp = video_index_path(clip) + '.tmp'
+    real_wait = asyncio.wait
+    left = []
+
+    async def run():
+        stop = asyncio.Event()
+
+        async def both_end(tasks, timeout=None, return_when=None):
+            """The indexer's end and the GO, both before the coroutine resumes."""
+            await asyncio.sleep(0)
+            while not os.path.exists(tmp):
+                await asyncio.sleep(0.01)
+            left.append(tmp)
+            stop.set()
+            return await real_wait(tasks, timeout=10, return_when=asyncio.ALL_COMPLETED)
+
+        monkeypatch.setattr(asyncio, 'wait', both_end)
+        try:
+            return await run_video_indexer(clip, stop=stop)
+        finally:
+            monkeypatch.setattr(asyncio, 'wait', real_wait)
+
+    assert asyncio.run(run()) is None                        # neither a success nor a failure
+    assert left and not os.path.exists(tmp)
+    assert os.path.exists(old_idx)

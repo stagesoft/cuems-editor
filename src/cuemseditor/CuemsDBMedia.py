@@ -245,25 +245,27 @@ async def run_video_indexer(file_path, timeout=VIDEO_INDEXER_TIMEOUT, stop=None,
         finally:
             if stopped is not None:
                 stopped.cancel()
-        if not work.done():
+        killed = not work.done()
+        if killed:
             proc.kill()
             await proc.wait()
-            await work
-            if stop is not None and stop.is_set():
-                tmp = video_index_path(file_path) + '.tmp'
-                with contextlib.suppress(FileNotFoundError):
-                    os.remove(tmp)
-                Logger.info(f'{VIDEO_INDEXER} stopped for {file_path}: a show started; '
-                            'its index is rebuilt at the next load')
-                return None
+        out, _ = await work
+        if not killed and proc.returncode == 0 and video_index_state(file_path) == INDEX_VALID:
+            return True
+        # The indexer may have ended by itself as the GO came: no failure either.
+        if stop is not None and stop.is_set():
+            tmp = video_index_path(file_path) + '.tmp'
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(tmp)
+            Logger.info(f'{VIDEO_INDEXER} stopped for {file_path}: a show started; '
+                        'its index is rebuilt at the next load')
+            return None
+        if killed:
             Logger.warning(f'{VIDEO_INDEXER} timed out after {timeout}s for {file_path}')
             return False
-        out, _ = work.result()
     except Exception as e:
         Logger.warning(f'{VIDEO_INDEXER} could not run for {file_path}: {type(e).__name__}: {e}')
         return False
-    if proc.returncode == 0 and video_index_state(file_path) == INDEX_VALID:
-        return True
     tail = (out or b'').decode('utf8', errors='replace').strip()[-300:]
     Logger.warning(f'{VIDEO_INDEXER} did not produce a valid index for {file_path} '
                    f'(rc={proc.returncode}): {tail}')
